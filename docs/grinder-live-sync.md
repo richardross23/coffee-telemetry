@@ -1,0 +1,14 @@
+# Grinder live sync and daily report
+
+Built 09/11/26. LaunchAgent `com.rwross.coffee-grinder-poll` on the Mac (m4home; script `~/.local/bin/coffee-grinder-poll`, source `tools/grinder/grinder_poll.py`, plist `tools/grinder/com.rwross.coffee-grinder-poll.plist`, log `~/Library/Logs/coffee-grinder-poll.log`) reads the grinder's `/stats` every 10 s from 06:30 to 11:05 and publishes each new grind, retained, to `coffee/grinder/last`. Only the Mac is on both the LAN and the grinder's AP (refuge has no Wi-Fi), and the espresso machine's smart switch runs 06:30-11:00 (Richard pulls 3-4 shots a day, grind to shot 1-2 minutes).
+
+- `shot-logger` on refuge attaches the newest unused grind seen before the pump started, within 5 minutes (15 until 10/11/26; shortened so a leftover grind from an unrecorded shot cannot attach to the next one), and marks the shot `grinder_source: live`; `backfill.py` leaves those shots alone. First real match 09/11/26 08:36.
+- At 11:05 the job counts the morning's shots, runs `coffee-fram-sync` if any lack `grinder_raw_ts`, and publishes `coffee/grinder/report` (retained; MQTT-discovered as `sensor.coffee_grinder_report`, state = date, attribute `message`).
+- The report appends "Doses running X g under/over target (last 10 shots)" and sets `dose_drift_g` when the median of the last 10 shots with `grinder_raw_ts` is at least 0.3 g from `bean_weight_g` with at least 8 on one side (errors of 2 g or more are ignored as a changed dose). Replay on 331 shots: first warning 05/05/26, 52 of 112 days, none outside the 29/04-21/10/26 fault.
+- Home Assistant automation `coffee_grinder_daily_report` pushes at 11:15, or says no report came. The push target is `notify.mobile_app_richards_iphone_18_pro`; the iPhone 15 Pro was retired 09/11/26, never target `mobile_app_richards_iphone_15_pro`.
+- Stop the job before flashing grinder firmware during 06:30-11:05. An automation reload in HA needs Richard or a `docker restart homeassistant` he approves.
+
+## The two coffee ESPHome boards
+
+- **Coffee Tank** at 192.168.1.172, firmware repo `water-meter`. Since 20/10/26 it publishes MQTT to the UGREEN broker (192.168.1.10); HA reads it natively (ESPHome integration, "Coffee Tank"). The `shot-logger` container on the UGREEN saves shots from it (3 captured 21/10/26): shot logging does not need the pro board.
+- **"Pro" board**, expected at 192.168.1.27, repo `richardross23/water-meter-pro`. It is the device the bespoke `native-subscriber` (`DEVICE_NAME=coffee-pro`, ESPHome native API) was built against and it exposes shot entities the tank build lacks. Unavailable in HA since 20/10/26 14:05. Parked at Richard's request, lowest priority; do not chase it. `DEVICE_HOST` in `~/docker/.env` stays `192.168.1.27` for when it returns. Do not point the subscriber at .172 (no shot entities).
