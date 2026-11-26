@@ -368,16 +368,17 @@
   .row .meta-line .bag { color: var(--good); font-variant-numeric: tabular-nums; }
   .row .meta-line .channel { color: var(--warn); }
 
-  /* Puck Resistance Index — recommends grind direction (see logger:compute_resistance_index).
-     Inline plain text to match the other meta chips. Hold state suppressed
-     (no chip when there's nothing to act on). Tooltip carries the long form. */
-  .row .meta-line .ri {
+  /* Grind advice — the trend rule (see logger:_annotate_grind_advice) as it
+     stood after this shot, the same advice the dial shows. Inline plain text
+     to match the other meta chips. Hold shows no chip. Tooltip carries the
+     long form. */
+  .row .meta-line .advice {
     font-variant-numeric: tabular-nums;
     font-weight: 500;
     letter-spacing: 0;
+    color: var(--warn);
   }
-  .row .meta-line .ri.ri-act1 { color: var(--warn); }
-  .row .meta-line .ri.ri-act2 { color: var(--bad); }
+  .row .meta-line .advice.big { color: var(--bad); }
 
   /* Header sparkline: last 10 RI values across all bags, oldest left → newest right. */
   #ri-spark {
@@ -1712,17 +1713,11 @@ function renderHistory(items) {
     if ((it.channeling ?? 0) >= 2) {
       meta2parts.push(`<span class="channel" title="${it.channeling} flow excursions during extraction — possible channeling">~ channel</span>`);
     }
-    if (typeof it.resistance_index === 'number') {
-      const ri = it.resistance_index;
-      // Chip uses the absolute per-bag baseline. Hold = no chip (cleaner row).
-      // Tooltip carries the full prescription; chip itself just shows direction
-      // + magnitude in σ to match the existing meta-line aesthetic.
-      let cls = null, lbl = '', tip = '';
-      if      (ri >  1.5) { cls = 'ri-act2'; lbl = 'coarser ×2'; tip = `Puck much more resistive than your normal for this bag (RI +${ri.toFixed(1)}σ) — go 2 clicks coarser`; }
-      else if (ri >  0.5) { cls = 'ri-act1'; lbl = 'coarser';    tip = `Puck more resistive than your normal for this bag (RI +${ri.toFixed(1)}σ) — 1 click coarser (confirm next shot)`; }
-      else if (ri < -1.5) { cls = 'ri-act2'; lbl = 'finer ×2';   tip = `Puck much less resistive than your normal for this bag (RI ${ri.toFixed(1)}σ) — go 2 clicks finer`; }
-      else if (ri < -0.5) { cls = 'ri-act1'; lbl = 'finer';      tip = `Puck less resistive than your normal for this bag (RI ${ri.toFixed(1)}σ) — 1 click finer (confirm next shot)`; }
-      if (cls) meta2parts.push(`<span class="ri ${cls}" title="${tip}">${lbl}</span>`);
+    const ga = it.grind_advice;
+    if (ga && (ga.advice === 'finer' || ga.advice === 'coarser')) {
+      const err = ga.median_error_s;
+      const tip = `The last ${ga.shots} shots ran a median ${Math.abs(err).toFixed(1)} s ${err > 0 ? 'slower' : 'faster'} than your ${ga.target_s} s target. Go ${ga.step_um} µm ${ga.advice}, from ${ga.grind_um} to ${ga.to_um}.`;
+      meta2parts.push(`<span class="advice${ga.step_um > 2 ? ' big' : ''}" title="${tip}">${ga.step_um}µm ${ga.advice}</span>`);
     }
     const bk = bagKey(it.metadata);
     if (bk && bagCounts[bk] > 1) {

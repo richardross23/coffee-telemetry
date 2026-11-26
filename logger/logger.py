@@ -304,9 +304,9 @@ def build_index_entry(name: str, data: dict) -> dict:
 #
 #   resistance_index         baselined against ALL other same-bag shots
 #                            ("is this puck on target vs how I usually
-#                            pull this bag?") — prescriptive, drives the
-#                            chip + grind-direction recommendation.
-#                            Stable; doesn't drift with the last few shots.
+#                            pull this bag?"). Stable; doesn't drift with
+#                            the last few shots. No longer shown: the
+#                            dashboard chip shows the grind advice below.
 #
 #   resistance_index_rolling baselined against the last RI_WINDOW prior
 #                            same-bag shots ("did this puck differ from
@@ -317,10 +317,8 @@ def build_index_entry(name: str, data: dict) -> dict:
 # tight / fine → consider coarser). RI < 0 = less resistive (puck loose
 # / coarse → consider finer). Units: σ of the respective baseline.
 #
-# An earlier version used only the rolling RI for the chip — it reinforced
-# drift instead of correcting toward the operator's normal. The absolute
-# (per-bag) baseline is the one to act on; rolling is just for spotting
-# session-scale drift.
+# The RI used to drive a per-shot grind chip; since 26/11/26 the chip shows the
+# trend-based grind advice instead, because one shot's RI mostly tracks noise.
 
 RI_WINDOW = 7              # rolling-baseline window (sparkline)
 RI_MIN_PRIORS_ROLLING = 5
@@ -404,6 +402,102 @@ def _annotate_resistance_indices(entries: list[dict]) -> None:
                 e.pop("resistance_index_rolling", None)
 
 
+# --- Grind advice -------------------------------------------------------------
+# Suggests a small grind change only once shot time has drifted for about two
+# mornings. At a fixed grind the time swings about ±3 s, mostly from one morning
+# to the next, so one shot says little. Counting restarts at every grind change
+# and every new bag, and the first shot after a change is left out because it
+# still holds grounds from the old setting (the GbS firmware discounts it too).
+# See docs/grind-advice.md.
+
+ADVICE_TARGET_S = 30.0          # pump on to pump off
+ADVICE_MIN_SHOTS = 6            # about two mornings
+ADVICE_WINDOW = 9
+ADVICE_BAND_S = 2.0
+ADVICE_SAME_SIDE = 0.75         # share of the window on the median's side
+ADVICE_BIG_ERROR_S = 5.0
+ADVICE_STEP_UM, ADVICE_BIG_STEP_UM = 2, 4
+ADVICE_MAX_DOSE_MISS_G = 0.5
+ADVICE_MAX_YIELD_MISS_G = 3.0   # against twice the dose
+ADVICE_MIN_SHOT_S = 10.0
+T_GRIND_ADVICE = "coffee/grind/advice"
+
+
+def _num(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _advice_error(entry: dict) -> float | None:
+    """Seconds off target, or None if the shot doesn't count."""
+    meta = entry.get("metadata") or {}
+    t, final = _num(entry.get("pump_off_at_s")), _num(entry.get("final_weight_g"))
+    dose, ground = _num(meta.get("bean_weight_g")), _num(meta.get("ground_weight_g"))
+    if None in (t, final, dose, ground) or t <= ADVICE_MIN_SHOT_S:
+        return None
+    if (abs(ground - dose) > ADVICE_MAX_DOSE_MISS_G
+            or abs(final - 2 * dose) > ADVICE_MAX_YIELD_MISS_G):
+        return None
+    return t - ADVICE_TARGET_S
+
+
+def _grind_advice(errors: list[float], grind: float) -> dict:
+    recent = errors[-ADVICE_WINDOW:]
+    advice = {"advice": "hold", "grind_um": grind, "shots": len(recent),
+              "target_s": ADVICE_TARGET_S}
+    if len(recent) < ADVICE_MIN_SHOTS:
+        return advice
+    median = statistics.median(recent)
+    advice["median_error_s"] = round(median, 1)
+    same_side = sum(1 for e in recent if e * median > 0) / len(recent)
+    if abs(median) < ADVICE_BAND_S or same_side < ADVICE_SAME_SIDE:
+        return advice
+    step = ADVICE_BIG_STEP_UM if abs(median) >= ADVICE_BIG_ERROR_S else ADVICE_STEP_UM
+    slow = median > 0   # slow shots want a coarser grind, a bigger burr distance
+    advice.update(advice="coarser" if slow else "finer", step_um=step,
+                  to_um=grind + step if slow else grind - step)
+    return advice
+
+
+def _annotate_grind_advice(entries: list[dict]) -> None:
+    """Give each shot with a grind reading the advice as it stood after that
+    shot. Mutates in place."""
+    errors: list[float] = []
+    last_grind, last_bag = None, None
+    for e in sorted(entries, key=lambda x: x.get("saved_at") or x.get("file") or ""):
+        meta = e.get("metadata") or {}
+        grind = _num(meta.get("grinder_setting"))
+        if grind is None:
+            e.pop("grind_advice", None)
+            continue
+        bag = _bag_key(meta)
+        changed = last_grind is not None and abs(grind - last_grind) >= ADVICE_STEP_UM
+        if changed or bag != last_bag:
+            errors = []
+        error = None if changed else _advice_error(e)
+        if error is not None:
+            errors.append(error)
+        e["grind_advice"] = _grind_advice(errors, grind)
+        last_grind, last_bag = grind, bag
+
+
+def current_advice() -> dict:
+    """The advice after the newest saved shot, tagged with that shot's id so
+    the dial only shows it on the matching shot."""
+    if not _index:
+        return {"advice": "none"}
+    newest = max(_index.values(), key=lambda e: e.get("saved_at") or e.get("file") or "")
+    advice = dict(newest.get("grind_advice") or {"advice": "none"})
+    advice.update(shot_id=newest.get("shot_id"), target_s=ADVICE_TARGET_S)
+    return advice
+
+
+def publish_advice(client) -> None:
+    client.publish(T_GRIND_ADVICE, json.dumps(current_advice()), qos=1, retain=True)
+
+
 # --- Index cache: in-memory mirror of shots/index.json -----------------------
 _index: dict[str, dict] = {}
 
@@ -451,10 +545,12 @@ def remove_from_index(name: str) -> None:
 def write_index() -> None:
     """Atomically write the index sorted by filename desc (newest first).
 
-    Resistance Index is computed here (not in build_index_entry) because it
-    depends on prior same-bag shots — needs the full collection in hand."""
+    Resistance Index and grind advice are computed here (not in
+    build_index_entry) because they depend on earlier shots — needs the full
+    collection in hand."""
     entries = list(_index.values())
     _annotate_resistance_indices(entries)
+    _annotate_grind_advice(entries)
     entries.sort(key=lambda e: e.get("file") or "", reverse=True)
     tmp = os.path.join(OUT, INDEX + ".tmp")
     with open(tmp, "w") as f:
@@ -496,6 +592,7 @@ def on_connect(client, userdata, flags, rc, properties=None):
            (T_SCALE_W, 0), (T_META_SET, 0), (T_DELETE, 0),
            (T_GRINDER_LAST, 1)]
     client.subscribe([(f"{ns}/{suf}", q) for ns in NAMESPACES for suf, q in qos])
+    publish_advice(client)
 
 
 def delete_shot(file_basename: str) -> tuple[bool, str]:
@@ -831,6 +928,7 @@ def on_message(client, userdata, msg):
         log.info("metadata for %s: %s", file_name, info)
         if ok:
             update_index(file_name)
+            publish_advice(client)
         return
 
     if suffix == T_DELETE:
@@ -842,6 +940,7 @@ def on_message(client, userdata, msg):
         log.info("delete: %s", info)
         if ok:
             remove_from_index(file_name)
+            publish_advice(client)
         return
 
     shot_id = str(payload.get("shot_id", "")).strip()
@@ -855,6 +954,7 @@ def on_message(client, userdata, msg):
         handle_shot_sample(shot_id, payload)
     elif suffix == T_END:
         handle_shot_end(shot_id, payload)
+        publish_advice(client)
 
 
 def main():
