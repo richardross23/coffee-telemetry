@@ -22,5 +22,5 @@ From the 62 shots between 08/11 and 26/11/26 with a measured grind:
 ## Where it goes
 - Each index entry with a grind reading gets `grind_advice`, as it stood after that shot: `advice` (`hold`, `finer` or `coarser`), `mode` (`trend` or `dial-in`), `reason` (`trend`, `big miss` or `dial-in`), `grind_um`, `target_s`, plus `step_um` and `to_um` for a change. Trend advice carries `shots` and, with enough evidence, `median_error_s`; the others carry the shot's `error_s`.
 - After each saved shot, on connect, and after a metadata edit or delete, the logger publishes the newest shot's advice, retained, to `coffee/grind/advice`, with that shot's `shot_id`. `advice` is `none` when the newest shot has no grind reading.
-- The dial shows it after a shot only when `shot_id` matches the shot it just pulled; otherwise it shows the time alone. While idle the dial keeps showing READY.
+- The dial shows it after a shot, beside the time, only when `shot_id` matches the shot it just pulled: HOLD, `+6µm` for coarser (the grinder reading goes up) or `−6µm` for finer. The words don't fit inside the dial's ring. Otherwise it shows the time alone. While idle the dial keeps showing READY.
 - The native subscriber (for the `coffee-pro` board) also writes `index.json` but doesn't compute `grind_advice`, so its writes would drop the dashboard chips until the logger next writes.

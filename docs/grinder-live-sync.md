@@ -7,6 +7,7 @@ Built 09/11/26. LaunchAgent `com.rwross.coffee-grinder-poll` on the Mac (m4home;
 - The report appends "Doses running X g under/over target (last 10 shots)" and sets `dose_drift_g` when the median of the last 10 shots with `grinder_raw_ts` is at least 0.3 g from `bean_weight_g` with at least 8 on one side (errors of 2 g or more are ignored as a changed dose). Replay on 331 shots: first warning 05/05/26, 52 of 112 days, none outside the 29/04-21/10/26 fault.
 - Home Assistant automation `coffee_grinder_daily_report` pushes at 11:15, or says no report came. The push target is `notify.mobile_app_richards_iphone_18_pro`; the iPhone 15 Pro was retired 09/11/26, never target `mobile_app_richards_iphone_15_pro`.
 - Stop the job before flashing grinder firmware during 06:30-11:05. An automation reload in HA needs Richard or a `docker restart homeassistant` he approves.
+- The grinder sometimes logs a grind at 0.00 g. In the FRAM dump of 09/11/26 that was 33 of 917 espresso grinds since 08/25, all on stock firmware. About 20 of them were full-length grinds (5.2-6.0 s), and the rest stopped short or ran long. The next one was 27/11/26 08:20: 5.6 s, the only one in 61 grinds since 09/11. Cause unknown. Richard leaves the portafilter on until the scale settles, so lifting it early is ruled out. The logger doesn't attach a 0 g grind, the grind advice leaves that shot out, and `backfill.py` rejects the record (more than 5 g off target), so the shot shows as missing grinder data in the report.
 
 ## The two coffee ESPHome boards
 
