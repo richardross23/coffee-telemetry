@@ -403,22 +403,31 @@ def _annotate_resistance_indices(entries: list[dict]) -> None:
 
 
 # --- Grind advice -------------------------------------------------------------
-# Suggests a small grind change only once shot time has drifted for about two
-# mornings. At a fixed grind the time swings about ±3 s, mostly from one morning
-# to the next, so one shot says little. Counting restarts at every grind change
-# and every new bag, and the first shot after a change is left out because it
-# still holds grounds from the old setting (the GbS firmware discounts it too).
-# See docs/grind-advice.md.
+# Two modes. The trend mode suggests a small grind change only once shot time
+# has drifted for about two mornings: at a fixed grind the time swings about
+# ±3 s, mostly from one morning to the next, so one shot says little. Its count
+# restarts at every grind change, and the first shot after a change is left out
+# because it still holds grounds from the old setting (the GbS discounts it too).
+# One shot 8 s or more off target, or a new bag, switches to dial-in: every shot
+# gets a step sized to its miss until two in a row land within 2 s, much as the
+# GbS reacts to a big miss. Shot time is projected to the target yield, so a
+# choked shot stopped early still counts. See docs/grind-advice.md.
 
-ADVICE_TARGET_S = 30.0          # pump on to pump off
+ADVICE_TARGET_S = 30.0          # pump on to pump off, for twice the dose
 ADVICE_MIN_SHOTS = 6            # about two mornings
 ADVICE_WINDOW = 9
-ADVICE_BAND_S = 2.0
+ADVICE_BAND_S = 3.0
 ADVICE_SAME_SIDE = 0.75         # share of the window on the median's side
 ADVICE_BIG_ERROR_S = 5.0
 ADVICE_STEP_UM, ADVICE_BIG_STEP_UM = 2, 4
+ADVICE_BIG_MISS_S = 8.0         # one shot this far off starts dial-in
+ADVICE_DIAL_IN_BAND_S = 2.0
+ADVICE_DIAL_IN_STREAK = 2       # shots in a row within the band to leave dial-in
+ADVICE_S_PER_UM = 0.85          # rough sensitivity, from the shots since 08/11/26
+ADVICE_CORRECTION = 0.6         # share of a miss to correct at once, as the GbS does
+ADVICE_MAX_STEP_UM = 8
 ADVICE_MAX_DOSE_MISS_G = 0.5
-ADVICE_MAX_YIELD_MISS_G = 3.0   # against twice the dose
+ADVICE_YIELD_SHARE = (0.5, 1.5)  # of the target yield; outside it, something else went wrong
 ADVICE_MIN_SHOT_S = 10.0
 T_GRIND_ADVICE = "coffee/grind/advice"
 
@@ -431,22 +440,39 @@ def _num(v) -> float | None:
 
 
 def _advice_error(entry: dict) -> float | None:
-    """Seconds off target, or None if the shot doesn't count."""
+    """Seconds off target, with the extraction after the first drop scaled to
+    the target yield (twice the dose), or None if the shot doesn't count."""
     meta = entry.get("metadata") or {}
     t, final = _num(entry.get("pump_off_at_s")), _num(entry.get("final_weight_g"))
     dose, ground = _num(meta.get("bean_weight_g")), _num(meta.get("ground_weight_g"))
-    if None in (t, final, dose, ground) or t <= ADVICE_MIN_SHOT_S:
+    if None in (t, final, dose, ground) or t <= ADVICE_MIN_SHOT_S or dose <= 0:
         return None
+    target = 2 * dose
     if (abs(ground - dose) > ADVICE_MAX_DOSE_MISS_G
-            or abs(final - 2 * dose) > ADVICE_MAX_YIELD_MISS_G):
+            or not ADVICE_YIELD_SHARE[0] <= final / target <= ADVICE_YIELD_SHARE[1]):
         return None
-    return t - ADVICE_TARGET_S
+    dwell = min(_num(entry.get("dwell_s")) or 0.0, t)
+    return dwell + (t - dwell) * target / final - ADVICE_TARGET_S
 
 
-def _grind_advice(errors: list[float], grind: float) -> dict:
+def _move(advice: dict, grind: float, error: float, step: int) -> dict:
+    slow = error > 0   # slow shots want a coarser grind, a bigger burr distance
+    advice.update(advice="coarser" if slow else "finer", step_um=step,
+                  to_um=grind + step if slow else grind - step)
+    return advice
+
+
+def _step_for(error: float) -> int:
+    """A step sized to one shot's miss, in whole 2 um notches."""
+    um = ADVICE_CORRECTION * abs(error) / ADVICE_S_PER_UM
+    notches = round(um / ADVICE_STEP_UM)
+    return max(ADVICE_STEP_UM, min(ADVICE_MAX_STEP_UM, ADVICE_STEP_UM * notches))
+
+
+def _trend_advice(errors: list[float], grind: float) -> dict:
     recent = errors[-ADVICE_WINDOW:]
-    advice = {"advice": "hold", "grind_um": grind, "shots": len(recent),
-              "target_s": ADVICE_TARGET_S}
+    advice = {"advice": "hold", "grind_um": grind, "target_s": ADVICE_TARGET_S,
+              "mode": "trend", "reason": "trend", "shots": len(recent)}
     if len(recent) < ADVICE_MIN_SHOTS:
         return advice
     median = statistics.median(recent)
@@ -455,17 +481,14 @@ def _grind_advice(errors: list[float], grind: float) -> dict:
     if abs(median) < ADVICE_BAND_S or same_side < ADVICE_SAME_SIDE:
         return advice
     step = ADVICE_BIG_STEP_UM if abs(median) >= ADVICE_BIG_ERROR_S else ADVICE_STEP_UM
-    slow = median > 0   # slow shots want a coarser grind, a bigger burr distance
-    advice.update(advice="coarser" if slow else "finer", step_um=step,
-                  to_um=grind + step if slow else grind - step)
-    return advice
+    return _move(advice, grind, median, step)
 
 
 def _annotate_grind_advice(entries: list[dict]) -> None:
     """Give each shot with a grind reading the advice as it stood after that
     shot. Mutates in place."""
     errors: list[float] = []
-    last_grind, last_bag = None, None
+    last_grind, last_bag, dial_in, streak = None, None, False, 0
     for e in sorted(entries, key=lambda x: x.get("saved_at") or x.get("file") or ""):
         meta = e.get("metadata") or {}
         grind = _num(meta.get("grinder_setting"))
@@ -474,12 +497,34 @@ def _annotate_grind_advice(entries: list[dict]) -> None:
             continue
         bag = _bag_key(meta)
         changed = last_grind is not None and abs(grind - last_grind) >= ADVICE_STEP_UM
-        if changed or bag != last_bag:
+        if last_bag is not None and bag != last_bag:
+            dial_in, streak, errors = True, 0, []
+        if changed:
             errors = []
-        error = None if changed else _advice_error(e)
+        error = _advice_error(e)
+        one_shot = {"advice": "hold", "grind_um": grind, "target_s": ADVICE_TARGET_S,
+                    "mode": "dial-in"}
         if error is not None:
-            errors.append(error)
-        e["grind_advice"] = _grind_advice(errors, grind)
+            one_shot["error_s"] = round(error, 1)
+
+        if not dial_in and error is not None and abs(error) >= ADVICE_BIG_MISS_S:
+            dial_in, streak, errors = True, 0, []
+            advice = _move(dict(one_shot, reason="big miss"), grind, error, _step_for(error))
+        elif dial_in:
+            advice = dict(one_shot, reason="dial-in")
+            if error is not None and abs(error) <= ADVICE_DIAL_IN_BAND_S:
+                streak += 1
+                if streak >= ADVICE_DIAL_IN_STREAK:
+                    dial_in, errors = False, []
+                    advice.update(mode="trend", reason="trend", shots=0)
+            elif error is not None:
+                streak = 0
+                _move(advice, grind, error, _step_for(error))
+        else:
+            if not changed and error is not None:
+                errors.append(error)
+            advice = _trend_advice(errors, grind)
+        e["grind_advice"] = advice
         last_grind, last_bag = grind, bag
 
 

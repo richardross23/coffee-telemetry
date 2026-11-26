@@ -23,15 +23,23 @@ import logger  # noqa: E402
 BAG = {"bean_brand": "Seven Seeds", "bean_type": "Golden Gate", "roast_date": "2026-11-11"}
 
 
-def shots(times, grind=150, bag=BAG, dose=20.0, ground=20.02, final=40.0, start=0):
+def shots(times, grind=150, bag=BAG, dose=20.0, ground=20.02, final=40.0, dwell=None, start=0):
     """Index entries, one per shot time (pump on to pump off), in time order."""
     out = []
     for i, t in enumerate(times, start):
         meta = dict(bag, bean_weight_g=dose, ground_weight_g=ground, grinder_setting=grind)
-        out.append({"file": f"f{i:03d}.json", "saved_at": f"2026-11-20T{i // 60:02d}:{i % 60:02d}:00Z",
-                    "shot_id": str(1000 + i), "pump_off_at_s": t, "final_weight_g": final,
-                    "metadata": meta})
+        entry = {"file": f"f{i:03d}.json", "saved_at": f"2026-11-20T{i // 60:02d}:{i % 60:02d}:00Z",
+                 "shot_id": str(1000 + i), "pump_off_at_s": t, "final_weight_g": final,
+                 "metadata": meta}
+        if dwell is not None:
+            entry["dwell_s"] = dwell
+        out.append(entry)
     return out
+
+
+def modes(entries):
+    logger._annotate_grind_advice(entries)
+    return [(e["grind_advice"]["advice"], e["grind_advice"]["mode"]) for e in entries]
 
 
 def advice(entries):
@@ -58,7 +66,7 @@ class GrindAdviceTest(unittest.TestCase):
         self.assertEqual((got["advice"], got["step_um"], got["to_um"]), ("coarser", 4, 154))
 
     def test_inside_the_band_holds(self):
-        self.assertEqual(advice(shots([31.5] * 6))["advice"], "hold")
+        self.assertEqual(advice(shots([32.5] * 6))["advice"], "hold")
 
     def test_shots_split_either_side_hold(self):
         # Median 2.75 s slow, but only 4 of 6 shots are slow.
@@ -74,15 +82,14 @@ class GrindAdviceTest(unittest.TestCase):
         entries += shots([33], grind=152, start=12)
         self.assertEqual(advice(entries)["advice"], "coarser")
 
-    def test_a_new_bag_restarts_the_count(self):
-        new_bag = dict(BAG, roast_date="2026-11-25")
-        got = advice(shots([33] * 6) + shots([33], bag=new_bag, start=6))
-        self.assertEqual((got["advice"], got["shots"]), ("hold", 1))
-
-    def test_missed_dose_and_yield_are_left_out(self):
-        entries = (shots([33] * 5) + shots([33], ground=19.4, start=5)
-                   + shots([33], final=44.0, start=6))
+    def test_a_missed_dose_is_left_out(self):
+        entries = shots([33] * 5) + shots([33], ground=19.4, start=5)
         self.assertEqual(advice(entries)["shots"], 5)
+
+    def test_a_long_yield_is_projected_back_to_the_target(self):
+        # 33 s for 44 g is 30 s for 40 g: counted, and on target.
+        got = advice(shots([33] * 6, final=44.0))
+        self.assertEqual((got["advice"], got["shots"], got["median_error_s"]), ("hold", 6, 0.0))
 
     def test_each_shot_keeps_the_advice_as_it_stood_then(self):
         entries = shots([33] * 6)
@@ -95,6 +102,43 @@ class GrindAdviceTest(unittest.TestCase):
         del entries[-1]["metadata"]["grinder_setting"]
         logger._annotate_grind_advice(entries)
         self.assertNotIn("grind_advice", entries[-1])
+
+
+class BigMissAndDialInTest(unittest.TestCase):
+    def test_one_shot_eight_seconds_slow_prompts_at_once(self):
+        got = advice(shots([30, 30, 30, 38]))
+        self.assertEqual((got["advice"], got["step_um"], got["to_um"], got["mode"], got["reason"]),
+                         ("coarser", 6, 156, "dial-in", "big miss"))
+        self.assertEqual(got["error_s"], 8.0)
+
+    def test_one_shot_eight_seconds_fast_prompts_finer(self):
+        got = advice(shots([22]))
+        self.assertEqual((got["advice"], got["step_um"], got["to_um"]), ("finer", 6, 144))
+
+    def test_a_big_step_is_capped_at_eight_microns(self):
+        self.assertEqual(advice(shots([45]))["step_um"], 8)
+
+    def test_a_choked_shot_stopped_early_is_projected_to_the_target_yield(self):
+        # 6 s to first drop, then 24 s for 27 g: about 41.6 s for 40 g.
+        got = advice(shots([30], final=27.0, dwell=6.0))
+        self.assertEqual((got["advice"], got["reason"], got["error_s"]), ("coarser", "big miss", 11.6))
+
+    def test_dial_in_judges_every_shot_until_two_in_a_row_land_within_2s(self):
+        entries = (shots([38]) + shots([34], grind=156, start=1)
+                   + shots([31.5, 30.5, 30], grind=158, start=2))
+        self.assertEqual(modes(entries), [("coarser", "dial-in"), ("coarser", "dial-in"),
+                                          ("hold", "dial-in"), ("hold", "trend"), ("hold", "trend")])
+        self.assertEqual(entries[1]["grind_advice"]["step_um"], 2)
+        self.assertEqual(entries[-1]["grind_advice"]["shots"], 1)
+
+    def test_a_miss_during_dial_in_restarts_the_in_band_count(self):
+        self.assertEqual(modes(shots([38, 30.5, 33, 30.5]))[-1], ("hold", "dial-in"))
+
+    def test_a_new_bag_starts_dialling_in(self):
+        new_bag = dict(BAG, roast_date="2026-11-25")
+        got = advice(shots([30] * 6) + shots([33], bag=new_bag, start=6))
+        self.assertEqual((got["advice"], got["step_um"], got["mode"], got["reason"]),
+                         ("coarser", 2, "dial-in", "dial-in"))
 
 
 class CurrentAdviceTest(unittest.TestCase):

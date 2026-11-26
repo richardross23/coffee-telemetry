@@ -1715,8 +1715,12 @@ function renderHistory(items) {
     }
     const ga = it.grind_advice;
     if (ga && (ga.advice === 'finer' || ga.advice === 'coarser')) {
-      const err = ga.median_error_s;
-      const tip = `The last ${ga.shots} shots ran a median ${Math.abs(err).toFixed(1)} s ${err > 0 ? 'slower' : 'faster'} than your ${ga.target_s} s target. Go ${ga.step_um} µm ${ga.advice}, from ${ga.grind_um} to ${ga.to_um}.`;
+      const err = ga.reason === 'trend' ? ga.median_error_s : ga.error_s;
+      const off = `${Math.abs(err).toFixed(1)} s ${err > 0 ? 'slower' : 'faster'} than your ${ga.target_s} s target`;
+      const why = ga.reason === 'trend' ? `The last ${ga.shots} shots ran a median ${off}.`
+        : ga.reason === 'big miss' ? `This shot ran ${off}, a big miss, so each shot gets advice until two in a row are within 2 s.`
+        : `Dialling in: this shot ran ${off}.`;
+      const tip = `${why} Go ${ga.step_um} µm ${ga.advice}, from ${ga.grind_um} to ${ga.to_um}.`;
       meta2parts.push(`<span class="advice${ga.step_um > 2 ? ' big' : ''}" title="${tip}">${ga.step_um}µm ${ga.advice}</span>`);
     }
     const bk = bagKey(it.metadata);
