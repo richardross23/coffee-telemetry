@@ -32,7 +32,7 @@ import time
 import urllib.request
 
 GRINDER = "http://192.168.4.1"
-BROKER = "192.168.1.10"
+BROKER = "mqtt-broker"    # your broker's address; set before installing
 SHOT_INDEX = f"http://{BROKER}:8418/shots/index.json"
 WIFI_IF = "en1"
 GRINDER_SSID = "E65GbW240216879-240216879"
