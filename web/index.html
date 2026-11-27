@@ -293,13 +293,35 @@
     #close-history { display: none; }
     .tab[data-mode="history"] { display: none; }
   }
+  #history-top {
+    position: sticky; top: 0; background: var(--bg-1); z-index: 1;
+    border-bottom: 1px solid var(--line);
+  }
   #history-header {
     padding: 14px 18px; font-size: 10px; color: var(--dim);
     text-transform: uppercase; letter-spacing: 0.14em;
-    border-bottom: 1px solid var(--line);
     display: flex; justify-content: space-between; align-items: center;
-    position: sticky; top: 0; background: var(--bg-1); z-index: 1;
   }
+
+  /* Trend strip: the shots the grind advice is judging, as seconds off the
+     target (up = slow), with the lines where the advice moves and the median. */
+  #trend-strip { padding: 0 18px 12px; }
+  #trend-strip:empty { display: none; }
+  #trend-strip .label {
+    font-size: 12px; color: var(--fg-2); margin-bottom: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  #trend-strip .label b { font-weight: 600; letter-spacing: 0.04em; color: var(--cream); }
+  #trend-strip .label b.move { color: var(--warn); }
+  #trend-strip svg { display: block; width: 100%; height: auto; overflow: visible; }
+  #trend-strip .zero { stroke: var(--line-bright); }
+  #trend-strip .band { stroke: var(--dim); stroke-dasharray: 3 3; }
+  #trend-strip .median { stroke: var(--cream); stroke-width: 1.5; }
+  #trend-strip .axis { fill: var(--fg-2); font: 10px 'Inter', sans-serif; }
+  #trend-strip .bar { fill: var(--good); }
+  #trend-strip .bar.off { fill: var(--warn); }
+  #trend-strip .bar.big { fill: var(--bad); }
+  #trend-strip .bar.skip { fill: none; stroke: var(--dim); stroke-width: 1; }
   #history-header .actions { display: flex; gap: 8px; align-items: center; }
   #history-header button {
     background: none; border: 1px solid var(--line-bright); color: var(--fg-2);
@@ -682,12 +704,15 @@
   </div>
 
   <aside id="history">
-    <div id="history-header">
-      <span>Recent shots<span id="ri-spark" title="Puck resistance trend across the last 10 shots — oldest left, newest right. Bars above the centre = puck more resistive (go coarser); below = less resistive (go finer)."></span></span>
-      <div class="actions">
-        <button id="back-to-live" title="Resume live updates">Live</button>
-        <button id="close-history" title="Hide panel" aria-label="Close">×</button>
+    <div id="history-top">
+      <div id="history-header">
+        <span>Recent shots<span id="ri-spark" title="Puck resistance trend across the last 10 shots — oldest left, newest right. Bars above the centre = puck more resistive (go coarser); below = less resistive (go finer)."></span></span>
+        <div class="actions">
+          <button id="back-to-live" title="Resume live updates">Live</button>
+          <button id="close-history" title="Hide panel" aria-label="Close">×</button>
+        </div>
       </div>
+      <div id="trend-strip"></div>
     </div>
     <div id="history-list"></div>
   </aside>
@@ -1658,8 +1683,98 @@ function renderRISpark(items) {
   }).join('');
 }
 
+// Seconds off target as text: "+0.9 s slow", "−1.2 s fast".
+function offText(v) {
+  if (Math.abs(v) < 0.05) return '0.0 s, on target';
+  return `${v > 0 ? '+' : '−'}${Math.abs(v).toFixed(1)} s ${v > 0 ? 'slow' : 'fast'}`;
+}
+
+function trendLabel(ga) {
+  const move = (ga.advice === 'coarser' || ga.advice === 'finer')
+    ? `<b class="move">${ga.step_um} µm ${ga.advice.toUpperCase()}</b>` : '<b>HOLD</b>';
+  const band = `±${ga.band_s} s`;
+  if (ga.mode === 'dial-in') {
+    const why = ga.reason === 'big miss' ? 'big miss, dialling in' : 'dialling in';
+    return `${move} · ${why} · ${ga.streak} of ${ga.streak_needed} within ${band}`;
+  }
+  if (ga.streak >= ga.streak_needed) {
+    return `${move} · dialled in: ${ga.streak_needed} in a row within ${band}`;
+  }
+  if (ga.median_error_s == null) {
+    return `${move} · ${ga.shots} of ${ga.min_shots} shots, no median yet`;
+  }
+  const median = `${move} · median ${offText(ga.median_error_s)}`;
+  if (ga.advice !== 'hold') return median;
+  return Math.abs(ga.median_error_s) >= ga.band_s ? `${median}, but shots split`
+    : `${median} · change at ${band}`;
+}
+
+function leftOutWhy(it) {
+  const a = it.grind_advice;
+  if (!a) return 'no grind reading';
+  if (typeof a.error_s === 'number') return 'first shot after a grind change, still holding old grounds';
+  if (it.metadata?.ground_weight_g == null) return 'no grinder data';
+  return 'dose, yield or time outside what the advice counts';
+}
+
+// The shots the latest grind advice was judged on (the logger's window), as
+// bars of seconds off target, oldest left. Shots it left out are outlined.
+function renderTrendStrip(items) {
+  const strip = document.getElementById('trend-strip');
+  const latest = items.find(it => it.grind_advice?.window_from);   // items are newest-first
+  if (!latest) { strip.innerHTML = ''; return; }
+  const ga = latest.grind_advice;
+  const shots = items.filter(it => it.file >= ga.window_from).reverse();
+
+  const W = 304, H = 72, left = 30, right = 46, mid = H / 2, half = H / 2 - 4;
+  const errs = shots.map(it => it.grind_advice?.error_s).filter(v => typeof v === 'number');
+  // Scale to the biggest miss, between 2 and 3 bands so the change lines stay
+  // readable; a bar past that is clipped (its hover text has the figure).
+  const range = Math.min(3 * ga.band_s, Math.max(2 * ga.band_s, ...errs.map(Math.abs)));
+  const y = v => mid - Math.max(-1, Math.min(1, v / range)) * half;
+  const slot = (W - left - right) / shots.length, bw = Math.min(12, slot * 0.6);
+
+  const bars = shots.map((it, i) => {
+    const a = it.grind_advice || {};
+    const x = (left + slot * i + (slot - bw) / 2).toFixed(1);
+    const dt = it.pump_time_s ?? it.pour_time_s ?? it.duration_s;
+    let tip = `${formatWhen(it.saved_at)} · ${dt != null ? dt.toFixed(1) + ' s' : '—'}`;
+    if (typeof a.error_s === 'number') tip += ` · ${offText(a.error_s)} against ${a.target_s} s, yield-adjusted`;
+    if (!a.counted) tip += ` · left out: ${leftOutWhy(it)}`;
+    let rect;
+    if (typeof a.error_s === 'number') {
+      const top = Math.min(y(a.error_s), mid), h = Math.max(1.5, Math.abs(y(a.error_s) - mid));
+      const cls = !a.counted ? 'skip' : a.reason === 'big miss' ? 'big'
+        : Math.abs(a.error_s) >= ga.band_s ? 'off' : '';
+      rect = `<rect class="bar ${cls}" x="${x}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1"/>`;
+    } else {
+      rect = `<rect class="bar skip" x="${x}" y="${mid - 3}" width="${bw.toFixed(1)}" height="6" rx="1"/>`;
+    }
+    return `<g><title>${escapeHtml(tip)}</title>${rect}</g>`;
+  }).join('');
+
+  const hi = y(ga.band_s).toFixed(1), lo = y(-ga.band_s).toFixed(1);
+  const median = ga.mode === 'trend' && ga.median_error_s != null
+    ? `<line class="median" x1="${left}" x2="${W - right}" y1="${y(ga.median_error_s).toFixed(1)}" y2="${y(ga.median_error_s).toFixed(1)}"/>`
+    : '';
+  strip.innerHTML = `
+    <div class="label">${trendLabel(ga)}</div>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Seconds off the ${ga.target_s} s target for the shots the grind advice is judging">
+      <line class="zero" x1="${left}" x2="${W - right}" y1="${mid}" y2="${mid}"/>
+      <line class="band" x1="${left}" x2="${W - right}" y1="${hi}" y2="${hi}"/>
+      <line class="band" x1="${left}" x2="${W - right}" y1="${lo}" y2="${lo}"/>
+      <text class="axis" x="0" y="${+hi + 3.5}">+${ga.band_s}s</text>
+      <text class="axis" x="0" y="${+lo + 3.5}">−${ga.band_s}s</text>
+      <text class="axis" x="${W}" y="${+hi + 3.5}" text-anchor="end">coarser</text>
+      <text class="axis" x="${W}" y="${+lo + 3.5}" text-anchor="end">finer</text>
+      ${bars}
+      ${median}
+    </svg>`;
+}
+
 function renderHistory(items) {
   renderRISpark(items);
+  renderTrendStrip(items);
   if (!items.length) {
     historyList.innerHTML = `<div id="history-empty">No shots saved yet</div>`;
     return;

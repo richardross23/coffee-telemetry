@@ -472,7 +472,8 @@ def _step_for(error: float) -> int:
 def _trend_advice(errors: list[float], grind: float) -> dict:
     recent = errors[-ADVICE_WINDOW:]
     advice = {"advice": "hold", "grind_um": grind, "target_s": ADVICE_TARGET_S,
-              "mode": "trend", "reason": "trend", "shots": len(recent)}
+              "mode": "trend", "reason": "trend", "shots": len(recent),
+              "band_s": ADVICE_BAND_S, "min_shots": ADVICE_MIN_SHOTS}
     if len(recent) < ADVICE_MIN_SHOTS:
         return advice
     median = statistics.median(recent)
@@ -486,8 +487,16 @@ def _trend_advice(errors: list[float], grind: float) -> dict:
 
 def _annotate_grind_advice(entries: list[dict]) -> None:
     """Give each shot with a grind reading the advice as it stood after that
-    shot. Mutates in place."""
-    errors: list[float] = []
+    shot. Mutates in place.
+
+    For the dashboard's trend strip, each advice also says which shots it was
+    judged on: `error_s` (when the shot can be judged), `counted` (its time fed
+    the advice) and `window_from`, the file of the window's first shot. The
+    window runs from the last restart (a grind change in trend mode, a big miss
+    or new bag in dial-in) and, in trend mode, rolls with the latest
+    ADVICE_WINDOW counted shots."""
+    counted: list[tuple[str, float]] = []   # (file, error) since the count restarted
+    start = None                            # file of the window's first shot
     last_grind, last_bag, dial_in, streak = None, None, False, 0
     for e in sorted(entries, key=lambda x: x.get("saved_at") or x.get("file") or ""):
         meta = e.get("metadata") or {}
@@ -495,35 +504,53 @@ def _annotate_grind_advice(entries: list[dict]) -> None:
         if grind is None:
             e.pop("grind_advice", None)
             continue
+        name = e.get("file")
+        start = start or name
         bag = _bag_key(meta)
         changed = last_grind is not None and abs(grind - last_grind) >= ADVICE_STEP_UM
         if last_bag is not None and bag != last_bag:
-            dial_in, streak, errors = True, 0, []
+            dial_in, streak, counted, start = True, 0, [], name
         if changed:
-            errors = []
+            counted = []
+            if not dial_in:
+                start = name
         error = _advice_error(e)
         one_shot = {"advice": "hold", "grind_um": grind, "target_s": ADVICE_TARGET_S,
-                    "mode": "dial-in"}
+                    "mode": "dial-in", "band_s": ADVICE_DIAL_IN_BAND_S,
+                    "streak_needed": ADVICE_DIAL_IN_STREAK}
         if error is not None:
             one_shot["error_s"] = round(error, 1)
+        window_from, leaving_dial_in = start, False
 
         if not dial_in and error is not None and abs(error) >= ADVICE_BIG_MISS_S:
-            dial_in, streak, errors = True, 0, []
-            advice = _move(dict(one_shot, reason="big miss"), grind, error, _step_for(error))
+            dial_in, streak, counted, start = True, 0, [], name
+            window_from, is_counted = name, True
+            advice = _move(dict(one_shot, reason="big miss", streak=0), grind, error,
+                           _step_for(error))
         elif dial_in:
             advice = dict(one_shot, reason="dial-in")
+            is_counted = error is not None
             if error is not None and abs(error) <= ADVICE_DIAL_IN_BAND_S:
                 streak += 1
                 if streak >= ADVICE_DIAL_IN_STREAK:
-                    dial_in, errors = False, []
+                    dial_in, counted, leaving_dial_in = False, [], True
                     advice.update(mode="trend", reason="trend", shots=0)
             elif error is not None:
                 streak = 0
                 _move(advice, grind, error, _step_for(error))
+            advice["streak"] = streak
         else:
-            if not changed and error is not None:
-                errors.append(error)
-            advice = _trend_advice(errors, grind)
+            is_counted = not changed and error is not None
+            if is_counted:
+                counted.append((name, error))
+            advice = _trend_advice([err for _, err in counted], grind)
+            if error is not None:
+                advice["error_s"] = round(error, 1)
+            if len(counted) > ADVICE_WINDOW:
+                window_from = counted[-ADVICE_WINDOW][0]
+        advice.update(counted=is_counted, window_from=window_from)
+        if leaving_dial_in:
+            start = None   # the next shot starts the trend window
         e["grind_advice"] = advice
         last_grind, last_bag = grind, bag
 

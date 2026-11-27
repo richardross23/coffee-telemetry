@@ -141,6 +141,53 @@ class BigMissAndDialInTest(unittest.TestCase):
                          ("coarser", 2, "dial-in", "dial-in"))
 
 
+class StripTest(unittest.TestCase):
+    """What the dashboard's trend strip reads: each shot's error, whether the
+    rule counted it, and where the window it was judged in starts."""
+
+    def annotate(self, entries):
+        logger._annotate_grind_advice(entries)
+        return [e["grind_advice"] for e in entries]
+
+    def test_trend_shots_keep_their_error_and_are_counted(self):
+        got = self.annotate(shots([31, 33]))
+        self.assertEqual([(a["error_s"], a["counted"]) for a in got], [(1.0, True), (3.0, True)])
+
+    def test_a_shot_left_out_is_not_counted_and_has_no_error(self):
+        got = self.annotate(shots([33], ground=19.4))[0]
+        self.assertFalse(got["counted"])
+        self.assertNotIn("error_s", got)
+
+    def test_the_first_shot_after_a_grind_change_has_an_error_but_is_not_counted(self):
+        got = self.annotate(shots([30]) + shots([33], grind=152, start=1))[-1]
+        self.assertEqual((got["error_s"], got["counted"]), (3.0, False))
+
+    def test_the_window_starts_at_the_grind_change(self):
+        got = self.annotate(shots([33] * 6) + shots([33] * 3, grind=152, start=6))[-1]
+        self.assertEqual(got["window_from"], "f006.json")
+
+    def test_the_window_rolls_to_the_latest_nine_counted_shots(self):
+        self.assertEqual(self.annotate(shots([30] * 12))[-1]["window_from"], "f003.json")
+
+    def test_trend_advice_carries_its_band_and_minimum(self):
+        got = self.annotate(shots([30]))[-1]
+        self.assertEqual((got["band_s"], got["min_shots"]), (3.0, 6))
+
+    def test_dial_in_window_starts_at_the_big_miss_and_tracks_the_streak(self):
+        entries = shots([30, 30, 38]) + shots([31.5], grind=156, start=3)
+        got = self.annotate(entries)[-1]
+        self.assertEqual((got["mode"], got["window_from"], got["band_s"], got["streak"],
+                          got["streak_needed"], got["counted"]),
+                         ("dial-in", "f002.json", 2.0, 1, 2, True))
+
+    def test_leaving_dial_in_starts_a_fresh_trend_window(self):
+        entries = (shots([38]) + shots([34], grind=156, start=1)
+                   + shots([31.5, 30.5, 30], grind=158, start=2))
+        got = self.annotate(entries)
+        self.assertEqual(got[3]["window_from"], "f000.json")
+        self.assertEqual((got[4]["mode"], got[4]["window_from"]), ("trend", "f004.json"))
+
+
 class CurrentAdviceTest(unittest.TestCase):
     def setUp(self):
         logger._index.clear()
